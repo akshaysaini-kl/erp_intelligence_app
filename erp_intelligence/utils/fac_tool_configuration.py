@@ -46,6 +46,12 @@ EXPORT_DESCRIPTION = (
     "Save supplied records as a private CSV, XLSX, DOCX or PDF file and return its "
     "download link. Creates only a File record. Disabled until an administrator enables it."
 )
+RECORDS_EXPORT_TOOL_NAME = "export_records"
+RECORDS_EXPORT_TOOL_MODULE_PATH = "erp_intelligence.tools.export_records.ExportRecords"
+RECORDS_EXPORT_DESCRIPTION = (
+    "Count, sample or export records on the server to a private CSV or XLSX file. "
+    "Creates only File records. Disabled until an administrator enables it."
+)
 
 CREATED = "created"
 EXISTS = "exists"
@@ -109,11 +115,22 @@ def ensure_disabled_export_tool_configuration() -> str:
     )
 
 
+def ensure_disabled_records_export_tool_configuration() -> str:
+    """Same for ``export_records``. It creates File records, so its category is write."""
+    return _ensure_disabled_row(
+        RECORDS_EXPORT_TOOL_NAME,
+        RECORDS_EXPORT_TOOL_MODULE_PATH,
+        RECORDS_EXPORT_DESCRIPTION,
+        category="write",
+    )
+
+
 def before_migrate() -> None:
     """Hook: runs before patches and before every app's ``after_migrate`` hooks."""
     ensure_disabled_tool_configuration()
     ensure_disabled_gap_tool_configuration()
     ensure_disabled_export_tool_configuration()
+    ensure_disabled_records_export_tool_configuration()
 
 
 def after_install() -> None:
@@ -121,3 +138,4 @@ def after_install() -> None:
     ensure_disabled_tool_configuration()
     ensure_disabled_gap_tool_configuration()
     ensure_disabled_export_tool_configuration()
+    ensure_disabled_records_export_tool_configuration()

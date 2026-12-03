@@ -661,22 +661,24 @@ class FileExportService:
             ) from None
 
     @staticmethod
-    def _save(file_name: str, content: bytes):
+    def _save(file_name: str, content: bytes, folder: str | None = None):
         """Store the content as a private File owned by the session user.
 
         Frappe's own File logic writes the file: it rejects files above the site's
         maximum size and adds a suffix when a file of the same name already exists, so
-        an earlier export is never overwritten.
+        an earlier export is never overwritten. ``folder`` (a File folder name such as
+        ``Home/ERP Exports``) is optional; Frappe uses ``Home`` without it.
         """
         try:
-            file_doc = frappe.get_doc(
-                {
-                    "doctype": "File",
-                    "file_name": file_name,
-                    "is_private": 1,
-                    "content": content,
-                }
-            )
+            values = {
+                "doctype": "File",
+                "file_name": file_name,
+                "is_private": 1,
+                "content": content,
+            }
+            if folder:
+                values["folder"] = folder
+            file_doc = frappe.get_doc(values)
             file_doc.insert()
         except (frappe.ValidationError, frappe.PermissionError):
             raise
