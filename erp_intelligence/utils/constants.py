@@ -211,6 +211,39 @@ LIMIT_DEFINITIONS = MappingProxyType(
             1,
             32_767,
         ),
+        # Server-side record export (export_records). The rows are read and written on
+        # the server, so they never pass through the agent.
+        # Most rows one file may hold.
+        "records_export_rows": LimitDefinition(
+            "erp_intelligence_records_export_max_rows", 100_000, 1, 500_000
+        ),
+        # Above this many rows the file is built by a background job instead of in
+        # the request.
+        "records_export_sync_rows": LimitDefinition(
+            "erp_intelligence_records_export_sync_rows", 50_000, 1, 500_000
+        ),
+        # Most parent documents and child rows one request may read.
+        "records_export_parent_scan": LimitDefinition(
+            "erp_intelligence_records_export_max_parent_scan", 200_000, 1, 2_000_000
+        ),
+        "records_export_row_scan": LimitDefinition(
+            "erp_intelligence_records_export_max_row_scan", 1_000_000, 1, 5_000_000
+        ),
+        # Parent documents read per query, and so per child-row query.
+        "records_export_parent_batch": LimitDefinition(
+            "erp_intelligence_records_export_parent_batch", 500, 1, 1_000
+        ),
+        # Time budget of a request, and of a background job.
+        "records_export_sync_seconds": LimitDefinition(
+            "erp_intelligence_records_export_sync_seconds", 60, 1, 120
+        ),
+        "records_export_job_seconds": LimitDefinition(
+            "erp_intelligence_records_export_job_seconds", 1_800, 60, 3_600
+        ),
+        # Exported files are deleted this many days after they were created.
+        "records_export_retention_days": LimitDefinition(
+            "erp_intelligence_records_export_retention_days", 7, 1, 365
+        ),
     }
 )
 
@@ -254,5 +287,18 @@ EXPORT_LIMIT_NAMES = (
     "export_document_records",
     "export_columns",
     "export_payload_bytes",
+    "export_cell_characters",
+)
+# Limits that only export_records uses, kept separate for the same reason.
+RECORD_EXPORT_LIMIT_NAMES = (
+    "records_export_rows",
+    "records_export_sync_rows",
+    "records_export_parent_scan",
+    "records_export_row_scan",
+    "records_export_parent_batch",
+    "records_export_sync_seconds",
+    "records_export_job_seconds",
+    "records_export_retention_days",
+    "export_columns",
     "export_cell_characters",
 )
