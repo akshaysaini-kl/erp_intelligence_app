@@ -216,6 +216,32 @@ class RuleDataAccess:
             raise RuleDataError("Count aggregation returned an unexpected result", code="incomplete")
         return rows[0][alias]
 
+    # --------------------------------------------------------------- permissions
+    def has_permission(
+        self,
+        doctype: str,
+        ptype: str,
+        values: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Return whether the current user may perform ``ptype`` on ``doctype``.
+
+        With ``values`` the check runs on an unsaved document built from them, so
+        Frappe also applies User Permissions to its link fields and child rows, the
+        same way ``insert`` does. Nothing is saved.
+        """
+        message_mark = self._message_mark()
+        try:
+            doc = frappe.get_doc({**dict(values), "doctype": doctype}) if values is not None else None
+            return bool(
+                frappe.has_permission(doctype, ptype, doc=doc, user=self._user or frappe.session.user)
+            )
+        except Exception as exc:  # noqa: BLE001 - reported as a data error
+            raise RuleDataError(
+                f"Permission check for {doctype} could not run: {exc}", code="permission_check_failed"
+            ) from None
+        finally:
+            self._discard_messages(message_mark)
+
     # ------------------------------------------------------------------ internals
     @staticmethod
     def _filters(filters: Sequence[Filter]) -> list[dict[str, Any]]:

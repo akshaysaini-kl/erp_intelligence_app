@@ -88,6 +88,7 @@ def get_default_registry() -> EvaluatorRegistry:
         # Imported here to avoid a circular import: evaluator modules use the
         # context and result helpers, which do not import the registry.
         from erp_intelligence.services.business_rules.evaluators import (
+            brand,
             delivery_note,
             pick_list,
             purchase_order,
@@ -101,5 +102,6 @@ def get_default_registry() -> EvaluatorRegistry:
         pick_list.register_all(registry)
         delivery_note.register_all(registry)
         sales_invoice.register_all(registry)
+        brand.register_all(registry)
         _default_registry = registry
     return _default_registry
