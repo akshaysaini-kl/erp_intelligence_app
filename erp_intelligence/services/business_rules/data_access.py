@@ -71,6 +71,18 @@ class RuleDataAccess:
             }
         return set(self._field_cache[doctype])
 
+    def queryable_fields(self, doctype: str) -> set[str]:
+        """Field names whose type the ERP Intelligence field policy allows in a query."""
+        from erp_intelligence.services.field_policy import FieldPolicy
+
+        allowed = FieldPolicy._QUERYABLE_FIELDTYPES
+        try:
+            meta = frappe.get_meta(doctype)
+        except Exception as exc:  # noqa: BLE001 - reported as a data error
+            raise RuleDataError(f"Metadata for {doctype} is unavailable: {exc}", code="metadata_unavailable") from None
+        names = {field.fieldname for field in meta.fields if field.fieldtype in allowed}
+        return names | {"name", "owner", "creation", "modified", "modified_by", "docstatus"}
+
     def require_fields(self, doctype: str, fieldnames: Iterable[str]) -> None:
         """Raise ``RuleDataError`` if any field is missing from the live DocType."""
         missing = sorted(set(fieldnames) - self.available_fields(doctype))
@@ -241,6 +253,84 @@ class RuleDataAccess:
             ) from None
         finally:
             self._discard_messages(message_mark)
+
+    def child_doctype(self, parent_doctype: str, table_field: str) -> str:
+        """Return the child DocType of ``parent_doctype.table_field``."""
+        try:
+            field = frappe.get_meta(parent_doctype).get_field(table_field)
+        except Exception as exc:  # noqa: BLE001 - reported as a data error
+            raise RuleDataError(f"Metadata for {parent_doctype} is unavailable: {exc}", code="metadata_unavailable") from None
+        if not field or field.fieldtype not in ("Table", "Table MultiSelect"):
+            raise RuleDataError(f"{parent_doctype} has no table field {table_field}", code="field_unavailable")
+        return field.options
+
+    def user_roles(self) -> set[str]:
+        """Return the roles of the current user (the session user FAC authenticated)."""
+        try:
+            return set(frappe.get_roles(self._user or frappe.session.user))
+        except Exception as exc:  # noqa: BLE001 - reported as a data error
+            raise RuleDataError(f"Roles could not be read: {exc}", code="roles_unavailable") from None
+
+    def fetch_parents_by_child(
+        self,
+        parent_doctype: str,
+        child_doctype: str,
+        child_field: str,
+        value: Any,
+        fields: Sequence[str],
+        filters: Sequence[Filter] = (),
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Return parent documents that have a child row with ``child_field = value``.
+
+        ERP Intelligence requests need explicit parent names for child rows, so this
+        reverse lookup uses ``frappe.get_list``, which applies the same role and User
+        Permission checks as the session user. More than ``limit`` parents raises
+        ``RuleDataError`` rather than returning a partial list.
+        """
+        self.require_fields(parent_doctype, [*fields, *(item[0] for item in filters)])
+        self.require_fields(child_doctype, [child_field])
+        key = json.dumps(
+            ["parents_by_child", parent_doctype, child_doctype, child_field, value, list(fields), list(filters)],
+            sort_keys=True,
+            default=str,
+        )
+        if key in self._memo:
+            return copy.deepcopy(self._memo[key])
+        message_mark = self._message_mark()
+        self.request_count += 1
+        try:
+            rows = frappe.get_list(
+                parent_doctype,
+                fields=[f"`tab{parent_doctype}`.`{field}`" for field in dict.fromkeys(["name", *fields])],
+                filters=[
+                    [child_doctype, child_field, "=", value],
+                    *[[parent_doctype, field, operator, operand] for field, operator, operand in filters],
+                ],
+                distinct=True,
+                limit_page_length=limit + 1,
+                user=self._user or frappe.session.user,
+            )
+        except frappe.PermissionError as exc:
+            raise RuleDataError(
+                f"Permission denied reading {parent_doctype}: {exc}", code="permission_denied"
+            ) from None
+        except Exception as exc:  # noqa: BLE001 - reported as a data error
+            raise RuleDataError(
+                f"{parent_doctype} lookup by {child_doctype}.{child_field} failed: {exc}",
+                code="request_invalid",
+            ) from None
+        finally:
+            self._discard_messages(message_mark)
+        if len(rows) > limit:
+            raise RuleDataError(
+                f"More than {limit} {parent_doctype} documents match. The evidence is incomplete.",
+                code="incomplete",
+            )
+        result = [dict(row) for row in rows]
+        self._memo[key] = copy.deepcopy(result)
+        return result
 
     # ------------------------------------------------------------------ internals
     @staticmethod
