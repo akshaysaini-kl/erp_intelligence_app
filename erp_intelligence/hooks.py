@@ -12,6 +12,7 @@ assistant_tools = [
     "erp_intelligence.tools.intelligence_request.IntelligenceRequest",
     "erp_intelligence.tools.evaluate_business_rules.EvaluateBusinessRules",
     "erp_intelligence.tools.fulfilment_gap.FulfilmentGap",
+    "erp_intelligence.tools.export_data_to_file.ExportDataToFile",
 ]
 
 # evaluate_business_rules and fulfilment_gap ship disabled: these hooks create their disabled FAC Tool
