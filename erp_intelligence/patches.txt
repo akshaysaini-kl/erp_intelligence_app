@@ -5,3 +5,4 @@ erp_intelligence.patches.seed_purchase_order_create_rule_set
 erp_intelligence.patches.reseed_purchase_order_create_rule_set
 erp_intelligence.patches.seed_sales_fulfilment_rule_sets
 erp_intelligence.patches.seed_brand_create_rule_set
+erp_intelligence.patches.seed_all_process_rule_sets

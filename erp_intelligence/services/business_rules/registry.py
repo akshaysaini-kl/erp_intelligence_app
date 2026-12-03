@@ -90,10 +90,15 @@ def get_default_registry() -> EvaluatorRegistry:
         from erp_intelligence.services.business_rules.evaluators import (
             brand,
             delivery_note,
+            generic,
+            masters,
+            order_lifecycle,
             pick_list,
+            purchase_invoice,
             purchase_order,
             sales_invoice,
             sales_order,
+            stock_flow,
         )
 
         registry = EvaluatorRegistry()
@@ -103,5 +108,10 @@ def get_default_registry() -> EvaluatorRegistry:
         delivery_note.register_all(registry)
         sales_invoice.register_all(registry)
         brand.register_all(registry)
+        generic.register_all(registry)
+        stock_flow.register_all(registry)
+        purchase_invoice.register_all(registry)
+        masters.register_all(registry)
+        order_lifecycle.register_all(registry)
         _default_registry = registry
     return _default_registry
