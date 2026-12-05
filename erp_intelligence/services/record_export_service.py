@@ -8,6 +8,11 @@
   download link and the totals are returned. A large export runs as a background job.
 * ``status``: the state of such a job, and its download link once it is done.
 
+With ``group_by`` and/or ``aggregations`` the output is one row per group instead of
+one row per record (for example quantity sold per item over invoice lines). Groups are
+built on the server from the same permission-checked rows, then sorted and cut to
+``limit``, so a ranking of any length can be exported without passing through the agent.
+
 A request names one top-level DocType (the parent) and, optionally, one of its child
 tables. With a child table, one output row is one child row, and the requested parent
 fields are repeated on every row (for example customer and PO number on every order
@@ -61,6 +66,10 @@ MAX_SAMPLE_SIZE = 20
 MAX_ROW_CONDITIONS = 5
 MAX_COMPUTED_COLUMNS = 5
 MAX_SORT_COLUMNS = 3
+MAX_GROUP_BY = 5
+MAX_AGGREGATIONS = 10
+AGGREGATE_OPERATIONS = ("sum", "count", "count_distinct", "avg", "min", "max")
+_NUMBER_AGGREGATES = frozenset({"sum", "avg"})
 
 # Exports are saved in this File folder, so the daily cleanup deletes only them.
 EXPORT_FOLDER_NAME = "ERP Exports"
@@ -98,7 +107,7 @@ class Column:
     source: str  # "parent", "child" or "computed"
     fieldname: str | None = None
     operation: str | None = None
-    operands: tuple[str, ...] = ()
+    operands: tuple[str, ...] = ()  # computed: two row fields; aggregate: one row column or none
 
 
 @dataclass(frozen=True)
@@ -122,6 +131,14 @@ class Plan:
     columns: tuple[Column, ...]
     sort: tuple[tuple[str, bool], ...]  # (column name, descending)
     number_fields: frozenset[str]  # row fields whose empty value counts as 0
+    row_columns: tuple[Column, ...] = ()  # columns of one record row (before grouping)
+    group_by: tuple[str, ...] = ()  # row column names; with aggregations, the plan is grouped
+    aggregations: tuple[Column, ...] = ()
+    limit: int | None = None  # rows of the file (after grouping and sort)
+
+    @property
+    def grouped(self) -> bool:
+        return bool(self.group_by or self.aggregations)
 
 
 @dataclass
@@ -141,6 +158,7 @@ class ScanResult:
     row_count: int = 0
     rows: list[dict[str, Any]] = field(default_factory=list)
     stopped_early: bool = False
+    groups: dict[tuple[Any, ...], dict[str, Any]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------- service
@@ -174,7 +192,7 @@ class RecordExportService:
 
     @classmethod
     def _count(cls, plan: Plan, limits: Mapping[str, int]) -> dict[str, Any]:
-        if plan.child_table is None and not plan.conditions:
+        if plan.child_table is None and not plan.conditions and not plan.grouped:
             # A plain document count is one permission-aware COUNT query.
             count = cls._count_documents(plan)
             result = ScanResult(parent_count=count, rows_scanned=count, row_count=count)
@@ -183,9 +201,9 @@ class RecordExportService:
                 plan,
                 limits,
                 Deadline(limits["records_export_sync_seconds"]),
-                keep_rows=False,
+                keep_rows=plan.grouped,
             )
-        return {
+        response = {
             "success": True,
             "mode": "count",
             "doctype": plan.doctype,
@@ -196,6 +214,9 @@ class RecordExportService:
             "row_limit": limits["records_export_rows"],
             "background_above_rows": limits["records_export_sync_rows"],
         }
+        if plan.grouped:
+            response["group_count"] = len(result.rows)
+        return response
 
     @staticmethod
     def _count_documents(plan: Plan) -> int:
@@ -229,13 +250,18 @@ class RecordExportService:
             limits,
             Deadline(limits["records_export_sync_seconds"]),
             keep_rows=True,
-            stop_after=size + 1,
+            stop_after=None if plan.grouped else size + 1,
         )
+        rows = cls._sorted(plan, result.rows) if plan.grouped else result.rows
+        total = len(rows) if plan.grouped else result.row_count
+        if plan.limit is not None:
+            rows = rows[: plan.limit]
+            total = min(total, plan.limit)
         records = [
             {column.name: _json_value(row.get(column.name)) for column in plan.columns}
-            for row in result.rows[:size]
+            for row in rows[:size]
         ]
-        return {
+        response = {
             "success": True,
             "mode": "sample",
             "doctype": plan.doctype,
@@ -246,9 +272,16 @@ class RecordExportService:
             ],
             "records": records,
             "returned_count": len(records),
-            "has_more": result.row_count > size,
-            "note": "Sample rows are the first matches by document name; sort applies to the file only.",
+            "has_more": total > size,
+            "note": (
+                "Grouped rows are sorted and cut to limit exactly as in the file."
+                if plan.grouped
+                else "Sample rows are the first matches by document name; sort applies to the file only."
+            ),
         }
+        if plan.grouped:
+            response.update({"group_count": total, "rows_aggregated": result.row_count})
+        return response
 
     # ----------------------------------------------------------------- export
 
@@ -267,7 +300,8 @@ class RecordExportService:
                 limits,
                 Deadline(limits["records_export_sync_seconds"]),
                 keep_rows=True,
-                stop_after=sync_rows + 1,
+                # Grouped rows are held as groups, so only the time limit sends them to the background.
+                stop_after=None if plan.grouped else sync_rows + 1,
             )
         except TimeoutError:
             return cls._enqueue(request, _("reading the rows takes longer than one request allows"))
@@ -291,6 +325,8 @@ class RecordExportService:
                 _("No rows match, so no file was created. Tell the user that nothing matched.")
             )
         rows = cls._sorted(plan, result.rows)
+        if plan.limit is not None:
+            rows = rows[: plan.limit]
         max_cell = limits["export_cell_characters"]
         table = Table(
             columns=tuple(column.header for column in plan.columns),
@@ -325,6 +361,11 @@ class RecordExportService:
             "is_private": True,
             "deleted_after_days": limits["records_export_retention_days"],
             "download_url": download_url(file_doc.file_url),
+            **(
+                {"group_count": len(result.rows), "rows_aggregated": result.row_count}
+                if plan.grouped
+                else {}
+            ),
         }
 
     @staticmethod
@@ -381,7 +422,7 @@ class RecordExportService:
                 limits,
                 Deadline(limits["records_export_job_seconds"]),
                 keep_rows=True,
-                stop_after=limits["records_export_rows"] + 1,
+                stop_after=None if plan.grouped else limits["records_export_rows"] + 1,
             )
             if result.stopped_early:
                 raise RecordExportError(
@@ -504,12 +545,23 @@ class RecordExportService:
                 result.row_count += 1
                 if keep_rows:
                     _add_computed(plan, row)
-                    result.rows.append(row)
+                    if plan.grouped:
+                        _accumulate(plan, result.groups, row)
+                        if len(result.groups) > limits["records_export_rows"]:
+                            raise RecordExportError(
+                                _("More than {0} groups match. Narrow the filters.").format(
+                                    limits["records_export_rows"]
+                                )
+                            )
+                    else:
+                        result.rows.append(row)
                 if stop_after is not None and result.row_count >= stop_after:
                     result.stopped_early = True
                     return result
             if len(parents) < batch:
                 break
+        if plan.grouped and keep_rows:
+            result.rows = _finish_groups(plan, result.groups)
         return result
 
     @classmethod
@@ -654,7 +706,17 @@ class RecordExportService:
             child_fields,
             computed,
         )
+        row_columns = columns
+        group_by, aggregations = _grouping(
+            request.get("group_by"), request.get("aggregations"), columns, parent_types, child_types
+        )
+        if group_by or aggregations:
+            by_name = {column.name: column for column in columns}
+            columns = (*(by_name[name] for name in group_by), *aggregations)
+        limit = _limit(request.get("limit"), limits["records_export_rows"])
         columns = _select_columns(columns, request.get("columns"), limits["export_columns"])
+        if not (group_by or aggregations):
+            row_columns = columns
         sort = _sort(request.get("sort"), columns)
         number_fields = frozenset(name for name, kind in row_types.items() if kind in _NUMBER_TYPES)
         return Plan(
@@ -672,6 +734,10 @@ class RecordExportService:
             columns=columns,
             sort=sort,
             number_fields=number_fields,
+            row_columns=row_columns,
+            group_by=group_by,
+            aggregations=aggregations,
+            limit=limit,
         )
 
 
@@ -904,12 +970,171 @@ def _sort(value: Any, columns: tuple[Column, ...]) -> tuple[tuple[str, bool], ..
     return tuple(result)
 
 
+def _column_family(
+    column: Column, parent_types: Mapping[str, str], child_types: Mapping[str, str]
+) -> str | None:
+    if column.source == "computed":
+        return "number"
+    types = child_types if column.source == "child" else parent_types
+    return _family(types.get(column.fieldname))
+
+
+def _grouping(
+    group_value: Any,
+    aggregation_value: Any,
+    columns: tuple[Column, ...],
+    parent_types: Mapping[str, str],
+    child_types: Mapping[str, str],
+) -> tuple[tuple[str, ...], tuple[Column, ...]]:
+    """Validate ``group_by`` and ``aggregations`` against the record row columns."""
+    by_name = {column.name: column for column in columns}
+    group_by = _name_list(group_value, "group_by")
+    if len(group_by) > MAX_GROUP_BY:
+        raise RecordExportError(_("group_by takes at most {0} columns").format(MAX_GROUP_BY))
+    missing = [name for name in group_by if name not in by_name]
+    if missing:
+        raise RecordExportError(
+            _("group_by columns not found: {0}. Available: {1}").format(
+                ", ".join(missing), ", ".join(by_name)
+            )
+        )
+    if aggregation_value is None:
+        return tuple(group_by), ()
+    if not isinstance(aggregation_value, list) or not 1 <= len(aggregation_value) <= MAX_AGGREGATIONS:
+        raise RecordExportError(
+            _("aggregations must be a list of 1 to {0} entries").format(MAX_AGGREGATIONS)
+        )
+    names = set(group_by)
+    result = []
+    for item in aggregation_value:
+        if (
+            not isinstance(item, Mapping)
+            or set(item) - {"name", "operation", "field", "header"}
+            or not {"name", "operation"} <= set(item)
+        ):
+            raise RecordExportError(
+                _("Each aggregation needs name and operation, and may have field and header")
+            )
+        name, operation, source = item["name"], item["operation"], item.get("field")
+        if not isinstance(name, str) or not name.replace("_", "").isalnum() or not name[0].isalpha():
+            raise RecordExportError(_("Aggregation name must be letters, digits and _: {0}").format(name))
+        if name in names or name in by_name:
+            raise RecordExportError(_("Aggregation name is already used: {0}").format(name))
+        names.add(name)
+        if operation not in AGGREGATE_OPERATIONS:
+            raise RecordExportError(
+                _("Aggregation operation must be one of: {0}").format(", ".join(AGGREGATE_OPERATIONS))
+            )
+        if source is None:
+            if operation != "count":
+                raise RecordExportError(_("Aggregation {0} needs a field").format(name))
+            operands: tuple[str, ...] = ()
+            default_header = _("Count")
+        else:
+            if source not in by_name:
+                raise RecordExportError(
+                    _("Aggregation field is not a column: {0}. Available: {1}").format(
+                        source, ", ".join(by_name)
+                    )
+                )
+            if source in group_by:
+                raise RecordExportError(_("Aggregation field is also in group_by: {0}").format(source))
+            family = _column_family(by_name[source], parent_types, child_types)
+            if operation in _NUMBER_AGGREGATES and family != "number":
+                raise RecordExportError(_("{0} needs a number column: {1}").format(operation, source))
+            if operation in {"min", "max"} and family not in {"number", "date", "datetime"}:
+                raise RecordExportError(_("{0} needs a number or date column: {1}").format(operation, source))
+            operands = (source,)
+            default_header = f"{operation.replace('_', ' ').title()} of {by_name[source].header}"
+        header = item.get("header") or default_header
+        if not isinstance(header, str) or not header.strip():
+            raise RecordExportError(_("Aggregation header must be text"))
+        result.append(
+            Column(
+                name=name,
+                header=clean_text(header.strip())[:140],
+                source="aggregate",
+                operation=operation,
+                operands=operands,
+            )
+        )
+    return tuple(group_by), tuple(result)
+
+
+def _limit(value: Any, maximum: int) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+        raise RecordExportError(_("limit must be a whole number from 1 to {0}").format(maximum))
+    return value
+
+
+def _accumulate(plan: Plan, groups: dict[tuple[Any, ...], dict[str, Any]], row: Mapping[str, Any]) -> None:
+    key = tuple(row.get(name) for name in plan.group_by)
+    state = groups.get(key)
+    if state is None:
+        state = groups[key] = {}
+        for column in plan.aggregations:
+            if column.operation == "count_distinct":
+                state[column.name] = set()
+            elif column.operation == "avg":
+                state[column.name] = [0, 0]
+            elif column.operation in {"sum", "count"}:
+                state[column.name] = 0
+            else:
+                state[column.name] = None
+    for column in plan.aggregations:
+        value = row.get(column.operands[0]) if column.operands else None
+        empty = value is None or value == ""
+        operation = column.operation
+        if operation == "count":
+            if not column.operands or not empty:
+                state[column.name] += 1
+        elif operation == "sum":
+            state[column.name] += 0 if empty else value
+        elif operation == "count_distinct":
+            if not empty:
+                state[column.name].add(value)
+        elif empty:
+            continue
+        elif operation == "avg":
+            state[column.name][0] += value
+            state[column.name][1] += 1
+        elif operation == "min":
+            current = state[column.name]
+            state[column.name] = value if current is None or value < current else current
+        else:
+            current = state[column.name]
+            state[column.name] = value if current is None or value > current else current
+
+
+def _finish_groups(plan: Plan, groups: Mapping[tuple[Any, ...], Mapping[str, Any]]) -> list[dict[str, Any]]:
+    rows = []
+    for key, state in groups.items():
+        row: dict[str, Any] = dict(zip(plan.group_by, key))
+        for column in plan.aggregations:
+            value = state[column.name]
+            if column.operation == "count_distinct":
+                value = len(value)
+            elif column.operation == "avg":
+                value = value[0] / value[1] if value[1] else None
+            if isinstance(value, decimal.Decimal):
+                value = float(value)
+            if isinstance(value, float):
+                # Sums of many floats carry binary noise (0.769999996); ERP amounts have
+                # at most 6 decimals.
+                value = round(value, 6)
+            row[column.name] = value
+        rows.append(row)
+    return rows
+
+
 # -------------------------------------------------------------- row helpers
 
 
 def _merge(plan: Plan, parent: Mapping[str, Any], child: Mapping[str, Any]) -> dict[str, Any]:
     row: dict[str, Any] = {}
-    for column in plan.columns:
+    for column in plan.row_columns:
         if column.source == "parent":
             row[column.name] = parent.get(column.fieldname)
         elif column.source == "child":
@@ -959,7 +1184,7 @@ def _compare(left: Any, operator: str, right: Any) -> bool:
 
 
 def _add_computed(plan: Plan, row: dict[str, Any]) -> None:
-    for column in plan.columns:
+    for column in plan.row_columns:
         if column.source != "computed":
             continue
         first, second = (_row_value(plan, row, name) or 0 for name in column.operands)

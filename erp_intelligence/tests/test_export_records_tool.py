@@ -274,6 +274,97 @@ class TestExportRecordsTool(FrappeTestCase):
         self.assertEqual(status["status"], "failed")
         self.assertIn("one file holds at most 1", status["error"])
 
+    # ---------------------------------------------------------------- grouped
+    def grouped_phone_args(self, mode, **extra):
+        # Alpha has phones 111, 112, 113 (one primary); Beta has 221, 222 (one primary).
+        return {
+            "mode": mode,
+            "doctype": "Contact",
+            "filters": [{"field": "first_name", "operator": "like", "value": f"{MARK}-%"}],
+            "fields": ["name", "first_name"],
+            "child_table": "phone_nos",
+            "child_fields": ["phone", "is_primary_phone", "is_primary_mobile_no"],
+            "computed_columns": [
+                {"name": "flags", "operation": "add", "fields": ["is_primary_phone", "is_primary_mobile_no"]}
+            ],
+            "group_by": ["first_name"],
+            "aggregations": [
+                {"name": "lines", "operation": "count"},
+                {"name": "primary", "operation": "sum", "field": "is_primary_phone"},
+                {"name": "flag_total", "operation": "sum", "field": "flags"},
+                {"name": "phones", "operation": "count_distinct", "field": "phone"},
+                {"name": "contacts", "operation": "count_distinct", "field": "name"},
+                {"name": "avg_mobile", "operation": "avg", "field": "is_primary_mobile_no"},
+                {"name": "max_mobile", "operation": "max", "field": "is_primary_mobile_no"},
+            ],
+            "sort": [{"column": "lines", "direction": "desc"}],
+            **extra,
+        }
+
+    def test_grouped_sample_is_sorted_and_aggregated(self):
+        result = self.run_tool(self.grouped_phone_args("sample"))
+        self.assertEqual((result["group_count"], result["rows_aggregated"], result["has_more"]), (2, 5, False))
+        self.assertEqual(
+            [column["name"] for column in result["columns"]],
+            ["first_name", "lines", "primary", "flag_total", "phones", "contacts", "avg_mobile", "max_mobile"],
+        )
+        alpha, beta = result["records"]
+        self.assertEqual(alpha["first_name"], f"{MARK}-Alpha")
+        self.assertEqual(
+            (alpha["lines"], alpha["primary"], alpha["flag_total"], alpha["phones"], alpha["contacts"], alpha["max_mobile"]),
+            (3, 1, 2, 3, 1, 1),
+        )
+        self.assertAlmostEqual(alpha["avg_mobile"], 1 / 3, places=6)
+        self.assertEqual((beta["lines"], beta["primary"], beta["flag_total"], beta["max_mobile"]), (2, 1, 1, 0))
+
+    def test_grouped_limit_count_and_export(self):
+        arguments = self.grouped_phone_args("count")
+        arguments["aggregations"] = [{"name": "lines", "operation": "count"}]
+        result = self.run_tool(arguments)
+        self.assertEqual((result["group_count"], result["row_count"]), (2, 5))
+        result = self.run_tool({**arguments, "mode": "sample", "limit": 1})
+        self.assertEqual((result["group_count"], result["has_more"]), (1, False))
+        self.assertEqual(result["records"], [{"first_name": f"{MARK}-Alpha", "lines": 3}])
+        result = self.run_tool({**arguments, "mode": "export", "file_name": "top_contacts", "limit": 1})
+        self.assertEqual((result["total_records"], result["group_count"], result["rows_aggregated"]), (1, 2, 5))
+        self.assertEqual(self.read_xlsx(result)[1:], [[f"{MARK}-Alpha", 3]])
+        # Totals without group_by: one row.
+        result = self.run_tool(
+            {**arguments, "mode": "export", "file_name": "total", "group_by": None,
+             "sort": None, "columns": ["lines"]}
+        )
+        self.assertEqual(self.read_xlsx(result), [["Count"], [5]])
+
+    def test_grouped_counts_respect_row_level_permissions(self):
+        arguments = self.todo_args(
+            "sample", group_by=["allocated_to"], aggregations=[{"name": "todos", "operation": "count"}]
+        )
+        result = self.run_tool(arguments, user=OWNER)
+        self.assertEqual(result["records"], [{"allocated_to": OWNER, "todos": 3}])
+        result = self.run_tool(
+            {**arguments, "sort": [{"column": "todos", "direction": "desc"}]}
+        )
+        self.assertEqual(
+            result["records"], [{"allocated_to": OWNER, "todos": 3}, {"allocated_to": OTHER, "todos": 1}]
+        )
+
+    def test_invalid_grouping_is_rejected(self):
+        base = self.grouped_phone_args("count")
+        cases = [
+            ({**base, "group_by": ["missing"]}, "group_by columns not found"),
+            ({**base, "aggregations": [{"name": "x", "operation": "median", "field": "flags"}]}, "operation must be one of"),
+            ({**base, "aggregations": [{"name": "x", "operation": "sum", "field": "phone"}]}, "needs a number column"),
+            ({**base, "aggregations": [{"name": "x", "operation": "sum"}]}, "needs a field"),
+            ({**base, "aggregations": [{"name": "first_name", "operation": "count"}]}, "already used"),
+            ({**base, "aggregations": [{"name": "x", "operation": "count", "field": "first_name"}]}, "also in group_by"),
+            ({**base, "aggregations": [{"name": "x", "operation": "sum", "field": "missing"}]}, "not a column"),
+            ({**base, "sort": [{"column": "phone", "direction": "asc"}]}, "not an output column"),
+            ({**base, "limit": 0}, "limit must be"),
+        ]
+        for arguments, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(RecordExportError, message):
+                self.run_tool(arguments)
+
     # -------------------------------------------------------------- validation
 
     def test_invalid_requests_are_rejected(self):

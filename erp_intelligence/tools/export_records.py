@@ -17,9 +17,12 @@ from frappe_assistant_core.core.base_tool import BaseTool
 
 from erp_intelligence.services.file_export_service import MAX_FILE_NAME_LENGTH, MAX_TITLE_LENGTH
 from erp_intelligence.services.record_export_service import (
+    AGGREGATE_OPERATIONS,
     DEFAULT_SAMPLE_SIZE,
     FILE_FORMATS,
+    MAX_AGGREGATIONS,
     MAX_COMPUTED_COLUMNS,
+    MAX_GROUP_BY,
     MAX_ROW_CONDITIONS,
     MAX_SAMPLE_SIZE,
     MAX_SORT_COLUMNS,
@@ -49,6 +52,7 @@ WHAT TO SEND
 - row_conditions (optional): compare two fields of the same row, for example {{"field": "qty", "operator": ">", "compare_to": "delivered_qty"}} for lines still pending. Empty numbers count as 0.
 - computed_columns (optional): {{"name": "pending_qty", "operation": "subtract", "fields": ["qty", "delivered_qty"], "header": "Pending Qty"}}.
 - columns (optional): output columns to keep, in order. A child field whose name is also a document field is named <child_table>.<field>. sort: list of {{column, direction}}, applied to the file.
+- group_by and aggregations (optional): one output row per group instead of one per record, for rankings and totals of any length. group_by: columns from fields/child_fields. aggregations: {{"name", "operation" (sum, count, count_distinct, avg, min, max), "field" (a column from fields, child_fields or computed_columns; not needed for count), "header"}}. Output columns are then group_by plus the aggregation names; sort and columns use those names. limit: keep only the first N rows after sort (top N). Example, quantity sold per item in November: doctype "Sales Invoice", filters docstatus = 1, is_return = 0, posting_date between, fields ["name"], child_table "items", child_fields ["item_code", "item_name", "stock_qty", "base_net_amount"], group_by ["item_code", "item_name"], aggregations [{{"name": "qty", "operation": "sum", "field": "stock_qty"}}, {{"name": "amount", "operation": "sum", "field": "base_net_amount"}}, {{"name": "invoices", "operation": "count_distinct", "field": "name"}}], sort [{{"column": "qty", "direction": "desc"}}], limit 500. With grouping, sample returns the first rows of the sorted result and group_count; count returns group_count.
 
 LIMITS
 At most {_ROWS:,} rows per file by default. Above {_SYNC_ROWS:,} rows the export runs in the background: the result has status "queued" and a job_id; call mode "status" with job_id until status is "completed", then give download_url.
@@ -88,6 +92,9 @@ class ExportRecords(BaseTool):
             "computed_columns",
             "columns",
             "sort",
+            "group_by",
+            "aggregations",
+            "limit",
             "sample_size",
             "file_name",
             "file_format",
@@ -166,6 +173,33 @@ class ExportRecords(BaseTool):
                         "additionalProperties": False,
                     },
                     "description": "Sort of the exported file, by output column.",
+                },
+                "group_by": {
+                    **_NAMES,
+                    "maxItems": MAX_GROUP_BY,
+                    "description": "Output one row per distinct value of these columns (from fields and child_fields).",
+                },
+                "aggregations": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_AGGREGATIONS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "operation": {"type": "string", "enum": list(AGGREGATE_OPERATIONS)},
+                            "field": {"type": "string"},
+                            "header": {"type": "string"},
+                        },
+                        "required": ["name", "operation"],
+                        "additionalProperties": False,
+                    },
+                    "description": "Values per group. field is a column from fields, child_fields or computed_columns; count needs none.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Keep only the first N output rows after sort (top N).",
                 },
                 "sample_size": {
                     "type": "integer",
