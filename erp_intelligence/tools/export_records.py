@@ -29,6 +29,14 @@ from erp_intelligence.services.record_export_service import (
     MODES,
     RecordExportService,
 )
+from erp_intelligence.services.record_query_service import (
+    COMPUTED_OPERATIONS,
+    JOIN_TYPES,
+    MAX_HAVING,
+    MAX_JOIN_ON,
+    MAX_JOINS,
+    PERIODS,
+)
 from erp_intelligence.utils.constants import LIMIT_DEFINITIONS
 
 TOOL_NAME = "export_records"
@@ -54,6 +62,16 @@ WHAT TO SEND
 - columns (optional): output columns to keep, in order. A child field whose name is also a document field is named <child_table>.<field>. sort: list of {{column, direction}}, applied to the file.
 - group_by and aggregations (optional): one output row per group instead of one per record, for rankings and totals of any length. group_by: columns from fields/child_fields. aggregations: {{"name", "operation" (sum, count, count_distinct, avg, min, max), "field" (a column from fields, child_fields or computed_columns; not needed for count), "header"}}. Output columns are then group_by plus the aggregation names; sort and columns use those names. limit: keep only the first N rows after sort (top N). Example, quantity sold per item in November: doctype "Sales Invoice", filters docstatus = 1, is_return = 0, posting_date between, fields ["name"], child_table "items", child_fields ["item_code", "item_name", "stock_qty", "base_net_amount"], group_by ["item_code", "item_name"], aggregations [{{"name": "qty", "operation": "sum", "field": "stock_qty"}}, {{"name": "amount", "operation": "sum", "field": "base_net_amount"}}, {{"name": "invoices", "operation": "count_distinct", "field": "name"}}], sort [{{"column": "qty", "direction": "desc"}}], limit 500. With grouping, sample returns the first rows of the sorted result and group_count; count returns group_count.
 
+ACROSS DOCTYPES: joins (one SQL query on the server; any size)
+Add "joins" (a list, may be empty) to query several DocTypes at once. Then refer to fields as "alias.field" everywhere (fields, filters, group_by, aggregations, computed_columns, row_conditions); base DocType fields need no alias. child_table/child_fields/child_filters are not used: join the child table instead.
+- {{"alias": "items", "child_table": "items"}}: rows of a child table of the base (or of "from": another alias). Inner join by default.
+- {{"alias": "item", "from": "items", "link_field": "item_code"}}: the DocType a Link field points to (Item). Left join by default.
+- {{"alias": "price", "doctype": "Item Price", "on": [{{"field": "item_code", "equals": "items.item_code"}}], "filters": [{{"field": "price_list", "operator": "=", "value": "Myntra"}}]}}: any DocType matched on fields (up to {MAX_JOIN_ON} pairs), with its own filters. Left join by default; "type": "inner" keeps only matched rows. A lookup with several matching rows repeats the row; filter it to one (for example price_list and selling).
+- Each DocType can appear once per query; at most {MAX_JOINS} joins. Permissions of every DocType apply; rows the user may not read are never joined.
+- fields entries: "items.item_code" or {{"field": "items.item_code", "as": "code", "header": "Code"}}. group_by entries also take "period": day, week, month, quarter or year for a Date field. computed_columns: add, subtract, multiply, divide. having: [{{"column": "qty", "operator": ">", "value": 100}}] filters groups. With grouping leave out fields: the output is group_by + aggregations.
+- Example, top items sold in November with Myntra price: doctype "Sales Invoice", filters docstatus = 1, is_return = 0, posting_date between; joins [items child_table, price doctype join above]; group_by ["items.item_code", "items.item_name", "price.price_list_rate"]; aggregations [{{"name": "qty", "operation": "sum", "field": "items.stock_qty"}}, {{"name": "amount", "operation": "sum", "field": "items.base_net_amount"}}]; sort qty desc; limit 500.
+- sample returns the first rows of the file in sort order plus row_count or group_count, so no separate count call is needed.
+
 LIMITS
 At most {_ROWS:,} rows per file by default. Above {_SYNC_ROWS:,} rows the export runs in the background: the result has status "queued" and a job_id; call mode "status" with job_id until status is "completed", then give download_url.
 
@@ -74,6 +92,17 @@ _FILTER = {
     "additionalProperties": False,
 }
 _NAMES = {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string", "minLength": 1}}
+_COLUMN = {
+    "anyOf": [
+        {"type": "string", "minLength": 1},
+        {
+            "type": "object",
+            "properties": {"field": {"type": "string"}, "as": {"type": "string"}, "header": {"type": "string"}},
+            "required": ["field"],
+            "additionalProperties": False,
+        },
+    ]
+}
 
 
 class ExportRecords(BaseTool):
@@ -92,6 +121,8 @@ class ExportRecords(BaseTool):
             "computed_columns",
             "columns",
             "sort",
+            "joins",
+            "having",
             "group_by",
             "aggregations",
             "limit",
@@ -124,7 +155,12 @@ class ExportRecords(BaseTool):
                 },
                 "doctype": {"type": "string", "minLength": 1, "description": "Top-level DocType, for example Sales Order."},
                 "filters": {"type": "array", "items": _FILTER, "description": "Filters on the DocType."},
-                "fields": {**_NAMES, "description": "Fields of the DocType to output."},
+                "fields": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": _COLUMN,
+                    "description": "Fields to output. With joins: alias.field, or {field, as, header}.",
+                },
                 "child_table": {"type": "string", "minLength": 1, "description": "Fieldname of a table of the DocType, for example items."},
                 "child_fields": {**_NAMES, "description": "Fields of the child table to output."},
                 "child_filters": {"type": "array", "items": _FILTER, "description": "Filters on the child table."},
@@ -150,7 +186,7 @@ class ExportRecords(BaseTool):
                         "type": "object",
                         "properties": {
                             "name": {"type": "string"},
-                            "operation": {"type": "string", "enum": ["subtract", "add"]},
+                            "operation": {"type": "string", "enum": list(COMPUTED_OPERATIONS)},
                             "fields": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string"}},
                             "header": {"type": "string"},
                         },
@@ -174,10 +210,71 @@ class ExportRecords(BaseTool):
                     },
                     "description": "Sort of the exported file, by output column.",
                 },
+                "joins": {
+                    "type": "array",
+                    "maxItems": MAX_JOINS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "alias": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,29}$"},
+                            "from": {"type": "string"},
+                            "child_table": {"type": "string"},
+                            "link_field": {"type": "string"},
+                            "doctype": {"type": "string"},
+                            "on": {
+                                "type": "array",
+                                "maxItems": MAX_JOIN_ON,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {"field": {"type": "string"}, "equals": {"type": "string"}},
+                                    "required": ["field", "equals"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                            "filters": {"type": "array", "items": _FILTER},
+                            "type": {"type": "string", "enum": list(JOIN_TYPES)},
+                        },
+                        "required": ["alias"],
+                        "additionalProperties": False,
+                    },
+                    "description": "Other DocTypes in the same query: child_table, link_field, or doctype with on. Fields are then alias.field.",
+                },
+                "having": {
+                    "type": "array",
+                    "maxItems": MAX_HAVING,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "column": {"type": "string"},
+                            "operator": {"type": "string", "enum": ["=", "!=", ">", ">=", "<", "<="]},
+                            "value": {},
+                        },
+                        "required": ["column", "operator", "value"],
+                        "additionalProperties": False,
+                    },
+                    "description": "With joins and grouping: keep groups where an output column compares to a value.",
+                },
                 "group_by": {
-                    **_NAMES,
+                    "type": "array",
+                    "minItems": 1,
                     "maxItems": MAX_GROUP_BY,
-                    "description": "Output one row per distinct value of these columns (from fields and child_fields).",
+                    "items": {
+                        "anyOf": [
+                            {"type": "string", "minLength": 1},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "field": {"type": "string"},
+                                    "as": {"type": "string"},
+                                    "header": {"type": "string"},
+                                    "period": {"type": "string", "enum": list(PERIODS)},
+                                },
+                                "required": ["field"],
+                                "additionalProperties": False,
+                            },
+                        ]
+                    },
+                    "description": "One output row per distinct value of these columns. With joins: alias.field, optionally with period.",
                 },
                 "aggregations": {
                     "type": "array",
