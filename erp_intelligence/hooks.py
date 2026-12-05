@@ -12,7 +12,15 @@ assistant_tools = [
     "erp_intelligence.tools.intelligence_request.IntelligenceRequest",
     "erp_intelligence.tools.evaluate_business_rules.EvaluateBusinessRules",
     "erp_intelligence.tools.fulfilment_gap.FulfilmentGap",
+    "erp_intelligence.tools.export_data_to_file.ExportDataToFile",
+    "erp_intelligence.tools.export_records.ExportRecords",
 ]
+
+# export_records saves its files in Home/ERP Exports; this deletes them after the
+# retention period (erp_intelligence_records_export_retention_days, default 7).
+scheduler_events = {
+    "daily": ["erp_intelligence.services.record_export_service.delete_expired_exports"],
+}
 
 # evaluate_business_rules and fulfilment_gap ship disabled: these hooks create their disabled FAC Tool
 # Configuration row before FAC's own migrate sync could create an enabled one.

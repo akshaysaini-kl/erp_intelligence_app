@@ -185,6 +185,65 @@ LIMIT_DEFINITIONS = MappingProxyType(
             1,
             50,
         ),
+        # File export (export_data_to_file). Every format is held in memory while it
+        # is built, so these bound memory use per call.
+        "export_records": LimitDefinition("erp_intelligence_export_max_records", 10_000, 1, 100_000),
+        # DOCX and PDF build a formatted table, which is far slower per row than CSV or
+        # XLSX, so they have their own, lower row limit.
+        "export_document_records": LimitDefinition(
+            "erp_intelligence_export_max_document_records",
+            2_000,
+            1,
+            10_000,
+        ),
+        "export_columns": LimitDefinition("erp_intelligence_export_max_columns", 100, 1, 500),
+        # Size of the supplied data, measured as compact UTF-8 JSON.
+        "export_payload_bytes": LimitDefinition(
+            "erp_intelligence_export_max_payload_bytes",
+            10 * 1024 * 1024,
+            1_024,
+            50 * 1024 * 1024,
+        ),
+        # 32,767 is the most characters an Excel cell can hold.
+        "export_cell_characters": LimitDefinition(
+            "erp_intelligence_export_max_cell_characters",
+            32_767,
+            1,
+            32_767,
+        ),
+        # Server-side record export (export_records). The rows are read and written on
+        # the server, so they never pass through the agent.
+        # Most rows one file may hold.
+        "records_export_rows": LimitDefinition(
+            "erp_intelligence_records_export_max_rows", 100_000, 1, 500_000
+        ),
+        # Above this many rows the file is built by a background job instead of in
+        # the request.
+        "records_export_sync_rows": LimitDefinition(
+            "erp_intelligence_records_export_sync_rows", 50_000, 1, 500_000
+        ),
+        # Most parent documents and child rows one request may read.
+        "records_export_parent_scan": LimitDefinition(
+            "erp_intelligence_records_export_max_parent_scan", 200_000, 1, 2_000_000
+        ),
+        "records_export_row_scan": LimitDefinition(
+            "erp_intelligence_records_export_max_row_scan", 1_000_000, 1, 5_000_000
+        ),
+        # Parent documents read per query, and so per child-row query.
+        "records_export_parent_batch": LimitDefinition(
+            "erp_intelligence_records_export_parent_batch", 500, 1, 1_000
+        ),
+        # Time budget of a request, and of a background job.
+        "records_export_sync_seconds": LimitDefinition(
+            "erp_intelligence_records_export_sync_seconds", 60, 1, 120
+        ),
+        "records_export_job_seconds": LimitDefinition(
+            "erp_intelligence_records_export_job_seconds", 1_800, 60, 3_600
+        ),
+        # Exported files are deleted this many days after they were created.
+        "records_export_retention_days": LimitDefinition(
+            "erp_intelligence_records_export_retention_days", 7, 1, 365
+        ),
     }
 )
 
@@ -219,4 +278,27 @@ CHILD_AGGREGATION_LIMIT_NAMES = (
     "child_agg_parent_batch",
     "child_agg_top_n",
     "child_agg_max_seconds",
+)
+
+# Limits that only export_data_to_file uses. Kept out of QUERY_LIMIT_NAMES for the same
+# reason as the child-aggregation limits.
+EXPORT_LIMIT_NAMES = (
+    "export_records",
+    "export_document_records",
+    "export_columns",
+    "export_payload_bytes",
+    "export_cell_characters",
+)
+# Limits that only export_records uses, kept separate for the same reason.
+RECORD_EXPORT_LIMIT_NAMES = (
+    "records_export_rows",
+    "records_export_sync_rows",
+    "records_export_parent_scan",
+    "records_export_row_scan",
+    "records_export_parent_batch",
+    "records_export_sync_seconds",
+    "records_export_job_seconds",
+    "records_export_retention_days",
+    "export_columns",
+    "export_cell_characters",
 )

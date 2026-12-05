@@ -1,4 +1,4 @@
-"""Keep ``evaluate_business_rules`` and ``fulfilment_gap`` disabled in FAC until an administrator enables them.
+"""Keep ``evaluate_business_rules``, ``fulfilment_gap`` and ``export_data_to_file`` disabled in FAC until an administrator enables them.
 
 FAC (Frappe Assistant Core) treats a tool with no ``FAC Tool Configuration`` row as
 enabled for every user, and its own migrate hook creates a missing row with
@@ -40,6 +40,18 @@ GAP_DESCRIPTION = (
     "Net requirement of open Sales Orders against stock. Read-only. "
     "Disabled until an administrator enables it."
 )
+EXPORT_TOOL_NAME = "export_data_to_file"
+EXPORT_TOOL_MODULE_PATH = "erp_intelligence.tools.export_data_to_file.ExportDataToFile"
+EXPORT_DESCRIPTION = (
+    "Save supplied records as a private CSV, XLSX, DOCX or PDF file and return its "
+    "download link. Creates only a File record. Disabled until an administrator enables it."
+)
+RECORDS_EXPORT_TOOL_NAME = "export_records"
+RECORDS_EXPORT_TOOL_MODULE_PATH = "erp_intelligence.tools.export_records.ExportRecords"
+RECORDS_EXPORT_DESCRIPTION = (
+    "Count, sample or export records on the server to a private CSV or XLSX file. "
+    "Creates only File records. Disabled until an administrator enables it."
+)
 
 CREATED = "created"
 EXISTS = "exists"
@@ -60,7 +72,9 @@ def ensure_disabled_tool_configuration(tool_name: str = TOOL_NAME) -> str:
     return _ensure_disabled_row(tool_name, TOOL_MODULE_PATH, DESCRIPTION)
 
 
-def _ensure_disabled_row(tool_name: str, module_path: str, description: str) -> str:
+def _ensure_disabled_row(
+    tool_name: str, module_path: str, description: str, category: str = "read_only"
+) -> str:
     try:
         if not frappe.db.table_exists(FAC_DOCTYPE):
             return SKIPPED
@@ -72,9 +86,9 @@ def _ensure_disabled_row(tool_name: str, module_path: str, description: str) -> 
         config.plugin_name = "custom_tools"
         config.description = description
         config.enabled = 0
-        # The tool only reads. FAC's detector cannot tell, so the category is set by hand.
-        config.tool_category = "read_only"
-        config.auto_detected_category = "read_only"
+        # FAC's detector cannot tell what these tools do, so the category is set by hand.
+        config.tool_category = category
+        config.auto_detected_category = category
         config.category_override = 1
         config.role_access_mode = "Allow All"
         config.source_app = "erp_intelligence"
@@ -94,13 +108,34 @@ def ensure_disabled_gap_tool_configuration() -> str:
     return _ensure_disabled_row(GAP_TOOL_NAME, GAP_TOOL_MODULE_PATH, GAP_DESCRIPTION)
 
 
+def ensure_disabled_export_tool_configuration() -> str:
+    """Same for ``export_data_to_file``. It creates File records, so its category is write."""
+    return _ensure_disabled_row(
+        EXPORT_TOOL_NAME, EXPORT_TOOL_MODULE_PATH, EXPORT_DESCRIPTION, category="write"
+    )
+
+
+def ensure_disabled_records_export_tool_configuration() -> str:
+    """Same for ``export_records``. It creates File records, so its category is write."""
+    return _ensure_disabled_row(
+        RECORDS_EXPORT_TOOL_NAME,
+        RECORDS_EXPORT_TOOL_MODULE_PATH,
+        RECORDS_EXPORT_DESCRIPTION,
+        category="write",
+    )
+
+
 def before_migrate() -> None:
     """Hook: runs before patches and before every app's ``after_migrate`` hooks."""
     ensure_disabled_tool_configuration()
     ensure_disabled_gap_tool_configuration()
+    ensure_disabled_export_tool_configuration()
+    ensure_disabled_records_export_tool_configuration()
 
 
 def after_install() -> None:
     """Hook: runs after ``bench install-app erp_intelligence``."""
     ensure_disabled_tool_configuration()
     ensure_disabled_gap_tool_configuration()
+    ensure_disabled_export_tool_configuration()
+    ensure_disabled_records_export_tool_configuration()
