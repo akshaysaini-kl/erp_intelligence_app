@@ -174,6 +174,11 @@ class RecordExportService:
             raise RecordExportError(_("mode must be one of: {0}").format(", ".join(MODES)))
         if mode == "status":
             return cls.job_status(request.get("job_id"))
+        if "joins" in request:
+            # Requests across DocTypes run as one SQL query (record_query_service).
+            from erp_intelligence.services.record_query_service import RecordQueryService
+
+            return RecordQueryService.run(request)
 
         limits = ConfigService.get_limits(*RECORD_EXPORT_LIMIT_NAMES)
         plan = cls.build_plan(request, limits)
@@ -414,6 +419,13 @@ class RecordExportService:
         owner = frappe.session.user
         _set_job(job_id, {"status": "running", "owner": owner})
         try:
+            if "joins" in request:
+                from erp_intelligence.services.record_query_service import RecordQueryService
+
+                outcome = RecordQueryService.run_job(request)
+                frappe.db.commit()
+                _set_job(job_id, {"status": "completed", "owner": owner, "result": outcome})
+                return
             limits = ConfigService.get_limits(*RECORD_EXPORT_LIMIT_NAMES)
             plan = cls.build_plan(request, limits)
             options = cls._file_options(request)
