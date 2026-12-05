@@ -365,6 +365,217 @@ class TestExportRecordsTool(FrappeTestCase):
             with self.subTest(message=message), self.assertRaisesRegex(RecordExportError, message):
                 self.run_tool(arguments)
 
+    # ------------------------------------------------------------------ joins
+    def contacts(self):
+        return {
+            name: frappe.db.get_value("Contact", {"first_name": f"{MARK}-{name}"}, "name")
+            for name in ("Alpha", "Beta")
+        }
+
+    def add_contact_todos(self):
+        """ToDos that refer to the contacts: Alpha has a High one (OWNER) and a Low one
+        (OTHER); Beta has none."""
+        alpha = self.contacts()["Alpha"]
+        frappe.set_user("Administrator")
+        if frappe.db.exists("ToDo", {"reference_name": alpha, "date": "2099-11-15"}):
+            return  # Records stay until the class rolls back.
+        for user, priority in ((OWNER, "High"), (OTHER, "Low")):
+            frappe.get_doc(
+                {
+                    "doctype": "ToDo",
+                    "description": f"{MARK} ref {priority}",
+                    "date": "2099-11-15",
+                    "priority": priority,
+                    "allocated_to": user,
+                    "reference_type": "Contact",
+                    "reference_name": alpha,
+                }
+            ).insert(ignore_permissions=True)
+
+    def join_args(self, mode, **extra):
+        return {
+            "mode": mode,
+            "doctype": "Contact",
+            "filters": [{"field": "first_name", "operator": "like", "value": f"{MARK}-%"}],
+            "joins": [{"alias": "phones", "child_table": "phone_nos"}],
+            **extra,
+        }
+
+    def test_joins_child_rows_grouping_and_row_columns(self):
+        result = self.run_tool(
+            self.join_args(
+                "sample",
+                group_by=["first_name"],
+                aggregations=[
+                    {"name": "lines", "operation": "count"},
+                    {"name": "primary", "operation": "sum", "field": "phones.is_primary_phone"},
+                    {"name": "phones", "operation": "count_distinct", "field": "phones.phone"},
+                    {"name": "flag_total", "operation": "sum", "field": "flags"},
+                ],
+                computed_columns=[
+                    {"name": "flags", "operation": "add", "fields": ["phones.is_primary_phone", "phones.is_primary_mobile_no"]}
+                ],
+                sort=[{"column": "lines", "direction": "desc"}],
+            )
+        )
+        self.assertEqual((result["group_count"], result["has_more"]), (2, False))
+        self.assertEqual(
+            result["records"],
+            [
+                {"first_name": f"{MARK}-Alpha", "lines": 3, "primary": 1, "phones": 3, "flag_total": 2},
+                {"first_name": f"{MARK}-Beta", "lines": 2, "primary": 1, "phones": 2, "flag_total": 1},
+            ],
+        )
+        # Row level: a row condition and computed columns, sorted like the file.
+        result = self.run_tool(
+            self.join_args(
+                "sample",
+                fields=["first_name", {"field": "phones.phone", "as": "number", "header": "Number"}],
+                computed_columns=[
+                    {"name": "twice", "operation": "multiply", "fields": ["phones.is_primary_phone", "phones.is_primary_phone"]},
+                    {"name": "ratio", "operation": "divide", "fields": ["phones.is_primary_phone", "phones.is_primary_mobile_no"]},
+                ],
+                row_conditions=[{"field": "phones.is_primary_phone", "operator": ">", "compare_to": "phones.is_primary_mobile_no"}],
+                sort=[{"column": "number", "direction": "desc"}],
+            )
+        )
+        self.assertEqual((result["row_count"], result["document_count"]), (2, 2))
+        self.assertEqual([row["number"] for row in result["records"]], ["221", "111"])
+        self.assertEqual((result["records"][0]["twice"], result["records"][0]["ratio"]), (1, None))
+        self.assertIn("Number", [column["header"] for column in result["columns"]])
+
+    def test_joins_lookup_doctype_link_period_having_and_limit(self):
+        self.add_contact_todos()
+        lookup = {
+            "alias": "todo",
+            "doctype": "ToDo",
+            "on": [{"field": "reference_name", "equals": "name"}],
+            "filters": [
+                {"field": "reference_type", "operator": "=", "value": "Contact"},
+                {"field": "priority", "operator": "=", "value": "High"},
+            ],
+        }
+        arguments = self.join_args(
+            "sample",
+            joins=[lookup],
+            group_by=["first_name"],
+            aggregations=[{"name": "high", "operation": "count_distinct", "field": "todo.name"}],
+            sort=[{"column": "high", "direction": "desc"}],
+        )
+        # A left join keeps Beta with no matching ToDo; an inner join drops it.
+        self.assertEqual(
+            [(row["first_name"][-5:], row["high"]) for row in self.run_tool(arguments)["records"]],
+            [("Alpha", 1), ("-Beta", 0)],
+        )
+        inner = {**arguments, "joins": [{**lookup, "type": "inner"}]}
+        self.assertEqual(self.run_tool(inner)["group_count"], 1)
+        # having and limit.
+        having = {**arguments, "having": [{"column": "high", "operator": ">", "value": 0}]}
+        self.assertEqual(self.run_tool({**having, "mode": "count"})["group_count"], 1)
+        limited = self.run_tool({**arguments, "limit": 1})
+        self.assertEqual((limited["group_count"], limited["returned_count"]), (1, 1))
+        # Link field join and grouping by month.
+        result = self.run_tool(
+            {
+                "mode": "sample",
+                "doctype": "ToDo",
+                "filters": [{"field": "date", "operator": ">=", "value": "2099-11-01"}],
+                "joins": [{"alias": "user", "link_field": "allocated_to"}],
+                "group_by": [{"field": "date", "period": "month", "as": "month"}, "user.email"],
+                "aggregations": [{"name": "todos", "operation": "count"}],
+                "sort": [{"column": "month", "direction": "asc"}, {"column": "email", "direction": "asc"}],
+            }
+        )
+        self.assertEqual(
+            [(row["month"], row["email"], row["todos"]) for row in result["records"]],
+            [("2099-11", OTHER, 1), ("2099-11", OWNER, 1), ("2099-12", OTHER, 1), ("2099-12", OWNER, 3)],
+        )
+
+    def test_joins_apply_row_permissions_of_every_doctype(self):
+        self.add_contact_todos()
+        arguments = {
+            "mode": "sample",
+            "doctype": "Contact",
+            "filters": [{"field": "first_name", "operator": "=", "value": f"{MARK}-Alpha"}],
+            "joins": [
+                {"alias": "todo", "doctype": "ToDo", "on": [{"field": "reference_name", "equals": "name"}]}
+            ],
+            "group_by": ["first_name"],
+            "aggregations": [{"name": "todos", "operation": "count_distinct", "field": "todo.name"}],
+        }
+        # Administrator sees both ToDos; OWNER only the one allocated to OWNER.
+        self.assertEqual(self.run_tool(arguments)["records"][0]["todos"], 2)
+        self.assertEqual(self.run_tool(arguments, user=OWNER)["records"][0]["todos"], 1)
+        # The base DocType is filtered too: OWNER sees only own ToDos.
+        todos = {
+            "mode": "count",
+            "doctype": "ToDo",
+            "filters": [{"field": "date", "operator": "=", "value": TODO_DATE}],
+            "joins": [],
+        }
+        self.assertEqual(self.run_tool(todos, user=OWNER)["row_count"], 3)
+        self.assertEqual(self.run_tool(todos)["row_count"], 4)
+        # A DocType the user may not read cannot be joined.
+        with self.assertRaises(frappe.PermissionError):
+            self.run_tool(
+                {**todos, "joins": [{"alias": "err", "doctype": "Error Log", "on": [{"field": "method", "equals": "name"}]}]},
+                user=OWNER,
+            )
+
+    def test_joins_export_and_background_job(self):
+        arguments = self.join_args(
+            "export",
+            file_name="contact_phones",
+            fields=["first_name", "phones.phone"],
+            sort=[{"column": "phone", "direction": "asc"}],
+        )
+        result = self.run_tool(arguments)
+        self.assertEqual((result["status"], result["total_records"]), ("completed", 5))
+        rows = self.read_xlsx(result)
+        self.assertEqual(rows[0], ["First Name", frappe.get_meta("Contact Phone").get_label("phone")])
+        self.assertEqual([row[1] for row in rows[1:]], ["111", "112", "113", "221", "222"])
+        config = {"erp_intelligence_records_export_sync_rows": 1}
+        with mock.patch("frappe.enqueue") as enqueue:
+            queued = self.run_tool(arguments, config=config)
+        self.assertEqual(queued["status"], "queued")
+        frappe.set_user("Administrator")
+        with mock.patch.dict(frappe.conf, {**ENABLED, **config}), mock.patch.object(frappe.db, "commit"):
+            svc.run_export_job(export_id=queued["job_id"], request=enqueue.call_args.kwargs["request"])
+        status = self.run_tool({"mode": "status", "job_id": queued["job_id"]})
+        self.assertEqual((status["status"], status["total_records"]), ("completed", 5))
+        self._paths.append(frappe.get_doc("File", status["file_id"]).get_full_path())
+
+    def test_permission_conditions_keep_literal_percent_signs(self):
+        from erp_intelligence.services import record_query_service as rqs
+
+        with mock.patch.object(
+            rqs.DatabaseQuery, "build_match_conditions", return_value="`tabToDo`.`owner` like '%x%'"
+        ):
+            self.assertEqual(rqs._permission_sql("ToDo"), "(`tabToDo`.`owner` like '%%x%%')")
+
+    def test_invalid_joins_are_rejected(self):
+        base = self.join_args("count")
+        cases = [
+            ({**base, "joins": [{"alias": "Bad"}]}, "alias must be"),
+            ({**base, "joins": [{"alias": "base", "child_table": "phone_nos"}]}, "alias must be"),
+            ({**base, "joins": [{"alias": "x", "child_table": "phone_nos", "link_field": "user"}]}, "exactly one of"),
+            ({**base, "joins": [{"alias": "x", "from": "nope", "child_table": "phone_nos"}]}, "Unknown source"),
+            ({**base, "joins": [{"alias": "x", "doctype": "Contact", "on": [{"field": "name", "equals": "name"}]}]}, "joined once"),
+            ({**base, "joins": [{"alias": "x", "link_field": "first_name"}]}, "must be a Link field"),
+            ({**base, "joins": [{"alias": "x", "doctype": "ToDo", "on": [{"field": "date", "equals": "first_name"}]}]}, "same kind"),
+            ({**base, "joins": [{"alias": "x", "doctype": "Contact Phone", "on": [{"field": "phone", "equals": "phone"}]}]}, "is a child table"),
+            ({**base, "joins": [base["joins"][0], {"alias": "y", "from": "phones", "child_table": "x"}]}, "not to another child table"),
+            ({**base, "child_table": "phone_nos"}, "not used with joins"),
+            ({**base, "fields": ["first_name"], "group_by": ["first_name"]}, "leave out fields"),
+            ({**base, "fields": ["phones.nope"]}, "has no field"),
+            ({**base, "group_by": [{"field": "first_name", "period": "month"}]}, "needs a Date"),
+            ({**base, "fields": ["first_name"], "having": [{"column": "first_name", "operator": "=", "value": "a"}]}, "having needs"),
+            ({**base, "fields": ["first_name", "phones.first_name"]}, "has no field"),
+        ]
+        for arguments, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(RecordExportError, message):
+                self.run_tool(arguments)
+
     # -------------------------------------------------------------- validation
 
     def test_invalid_requests_are_rejected(self):
